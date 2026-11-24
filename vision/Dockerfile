@@ -1,4 +1,4 @@
-# MoultGPT — vision/ backend image (YOLO + XGBoost + FastSAM, CPU inference)
+# MoultGPT — vision/ backend image (YOLO + SAHI rescue + unified XGBoost + FastSAM, CPU inference)
 #
 # Model weights (vision/models/*.pt, *.pkl) are NOT baked into the image —
 # mount them as a volume (see docker-compose.yml) so the image stays
@@ -27,9 +27,8 @@ RUN pip install --no-cache-dir torch==2.3.0 --index-url https://download.pytorch
 
 COPY backend/ backend/
 
-ENV MODEL_PATH=/app/models/yolo_detect.pt \
-    STAGE_MODEL_PATH=/app/models/xgboost_stage.pkl \
-    LABEL_ENCODER_PATH=/app/models/label_encoder.pkl \
+ENV MODEL_PATH=/app/models/yolo_detect_GROUPED_SPLIT.pt \
+    STAGE_MODEL_PATH=/app/models/xgboost_unified_weighted.pkl \
     FASTSAM_WEIGHTS=/app/models/FastSAM-x.pt \
     USE_CUDA=false \
     USE_MPS=false \

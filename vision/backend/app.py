@@ -1,4 +1,19 @@
-# app.py — MoultVision backend (YOLO + XGBoost + FastSAM)
+# app.py — MoultVision backend (YOLO + conditional SAHI rescue + unified XGBoost + FastSAM)
+#
+# Stage pipeline = the final configuration evaluated in the paper (Section 5.2,
+# Table 3, last row) and in scripts/pipeline/unified_classifier_eval.py with
+# `--backend standard --rescue`:
+#   1. standard whole-image YOLO inference (grouped-split detector);
+#   2. if it returns no organism AND no exuviae box -> one SAHI tiled pass at
+#      low confidence (rescue);
+#   3. best organism / exuviae box -> features -> unified class-weighted
+#      XGBoost (moulting vs post-moult), also for organism-only or
+#      exuviae-only evidence;
+#   4. no box after both passes -> no stage (unresolved).
+# Feature computation, detection filtering and default thresholds are copied
+# from unified_classifier_eval.py and MUST stay identical to it; otherwise the
+# demo no longer runs the evaluated pipeline.
+# FastSAM masks are for visualisation only and never affect the stage.
 import os, io, time, platform, math, base64
 from typing import List, Optional
 
@@ -6,45 +21,46 @@ from flask import Flask, request, jsonify
 from flask_cors import CORS
 from PIL import Image, ImageStat
 import numpy as np
+import pandas as pd
 import torch
 from ultralytics import YOLO
 import joblib
 
 # ───────────────────────── Config ─────────────────────────
-PORT               = int(os.getenv("PORT", 5001))
-MODEL_PATH         = os.getenv("MODEL_PATH", "./models/yolo_detect.pt")
-STAGE_MODEL_PATH   = os.getenv("STAGE_MODEL_PATH", "./models/xgboost_stage.pkl")
-LABEL_ENCODER_PATH = os.getenv("LABEL_ENCODER_PATH", "./models/label_encoder.pkl")
-FASTSAM_WEIGHTS    = os.getenv("FASTSAM_WEIGHTS", "./models/FastSAM-x.pt")
+PORT             = int(os.getenv("PORT", 5001))
+MODEL_PATH       = os.getenv("MODEL_PATH", "./models/yolo_detect_GROUPED_SPLIT.pt")
+STAGE_MODEL_PATH = os.getenv("STAGE_MODEL_PATH", "./models/xgboost_unified_weighted.pkl")
+FASTSAM_WEIGHTS  = os.getenv("FASTSAM_WEIGHTS", "./models/FastSAM-x.pt")
 
+# Primary pass (same defaults as unified_classifier_eval.py, standard backend)
 CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", 0.35))
 IOU_THRESHOLD  = float(os.getenv("IOU_THRESHOLD", 0.45))
 IMG_SIZE       = int(os.getenv("IMG_SIZE", "1024"))
 IOU_CROSS_NMS  = float(os.getenv("IOU_CROSS_NMS", "0.50"))
+
+# Rescue pass (paper Section 3.7: conf 0.10, overlap 0.35, slice 900)
+RESCUE_ENABLED = os.getenv("RESCUE_ENABLED", "1").lower() in ("1", "true", "yes")
+RESCUE_CONF    = float(os.getenv("RESCUE_CONF", 0.10))
+RESCUE_OVERLAP = float(os.getenv("RESCUE_OVERLAP", 0.35))
+RESCUE_SLICE   = int(os.getenv("RESCUE_SLICE", 900))
+
 REQ_CUDA       = os.getenv("USE_CUDA", "auto").lower()
 REQ_MPS        = os.getenv("USE_MPS",  "auto").lower()
 DEBUG_FEATURES = os.getenv("DEBUG_FEATURES", "0").lower() in ("1", "true", "yes")
 
-# Distance bias (only when both boxes are present)
-ALPHA_DIST        = float(os.getenv("ALPHA_DIST", 0.45))
-DIST_SCALE        = float(os.getenv("DIST_SCALE", 0.80))
-
-# Hard rule towards post-moult
-DIST_POST_HARD    = float(os.getenv("DIST_POST_HARD", 0.33))
-AREA_RATIO_POST   = float(os.getenv("AREA_RATIO_POST", 0.55))
-OVERLAP_POST_MAX  = float(os.getenv("OVERLAP_POST_MAX", 0.03))
-
-# ─────────────────────── XGBoost Features ───────────────────────
-TRAIN_FEATURES = [
+# Fallbacks, only used if the classifier bundle does not carry them
+DEFAULT_FEATURES = [
     "box_overlap", "dist_centroids", "x_organism", "y_organism",
     "x_exuviae", "y_exuviae", "h_exuviae",
     "org_mean_g", "org_mean_gray",
     "taxon_group_Crustacea", "taxon_group_Hexapoda",
     "taxon_group_Chelicerata", "taxon_group_Myriapoda",
-    "only_exuviae"
+    "organism_detected", "exuviae_detected",
 ]
-# Fixed mapping index → label
-IDX2LABEL = ["post-moult", "moulting", "exuviae"]
+DEFAULT_CLASSES = ["moulting", "post-moult"]
+VALID_TAXON_GROUPS = ["Chelicerata", "Crustacea", "Hexapoda", "Myriapoda"]
+# taxon_id sent by both frontends (frontend/index.html, vision/frontend)
+TAXON_ID_TO_GROUP = {0: "Crustacea", 1: "Hexapoda", 2: "Chelicerata", 3: "Myriapoda"}
 
 # ───────────────────────── Device ─────────────────────────
 def pick_device() -> str:
@@ -79,26 +95,38 @@ try:
 except Exception as e:
     LOAD_ERR = str(e)
 
-# ───────────────────── XGBoost load ─────────────────────
-STAGE_OK, STAGE_ERR = False, None
-stage_clf, class_labels = None, None
-try:
-    stage_clf = joblib.load(STAGE_MODEL_PATH)
+# ─────────────────────── SAHI rescue load ───────────────────────
+RESCUE_OK, RESCUE_ERR, rescue_model = False, None, None
+if RESCUE_ENABLED and MODEL_OK:
+    try:
+        from sahi import AutoDetectionModel
+        from sahi.predict import get_sliced_prediction
+        rescue_model = AutoDetectionModel.from_pretrained(
+            model_type="ultralytics", model_path=MODEL_PATH,
+            confidence_threshold=RESCUE_CONF, device=DEVICE,
+        )
+        RESCUE_OK = True
+    except Exception as e:
+        RESCUE_ERR = f"Cannot load SAHI rescue: {e}"
+elif not RESCUE_ENABLED:
+    RESCUE_ERR = "disabled (RESCUE_ENABLED=0)"
 
-    # Try to recover class labels from the model / encoder
-    if hasattr(stage_clf, "classes_"):
-        class_labels = [str(c) for c in list(stage_clf.classes_)]
-    elif hasattr(stage_clf, "label_encoder_"):
-        class_labels = [str(c) for c in list(stage_clf.label_encoder_.classes_)]
-    elif os.path.exists(LABEL_ENCODER_PATH):
-        le = joblib.load(LABEL_ENCODER_PATH)
-        if hasattr(le, "classes_"):
-            class_labels = [str(c) for c in list(le.classes_)]
+# ───────────────────── Unified XGBoost load ─────────────────────
+STAGE_OK, STAGE_ERR = False, None
+stage_clf, STAGE_FEATURES, STAGE_CLASSES, STAGE_META = None, DEFAULT_FEATURES, DEFAULT_CLASSES, {}
+try:
+    bundle = joblib.load(STAGE_MODEL_PATH)
+    if not isinstance(bundle, dict) or "model" not in bundle:
+        raise ValueError("expected a bundle saved by unified_classifier_eval.py --save_model "
+                         "(the old xgboost_stage.pkl is not compatible with this pipeline)")
+    stage_clf = bundle["model"]
+    STAGE_FEATURES = list(bundle.get("features", DEFAULT_FEATURES))
+    STAGE_CLASSES = list(bundle.get("classes", DEFAULT_CLASSES))
+    STAGE_META = {k: bundle[k] for k in ("scale_pos_weight", "seed", "train_n_base",
+                                         "train_n_augmented", "detector") if k in bundle}
     STAGE_OK = True
 except Exception as e:
-    STAGE_ERR = f"Cannot load XGB: {e}"
-    stage_clf = None
-    class_labels = None
+    STAGE_ERR = f"Cannot load stage classifier: {e}"
 
 # ───────────────────── FastSAM import+init ─────────────────────
 def _import_fastsam():
@@ -170,24 +198,20 @@ def model_names(m):
         return m.model.names
     return None
 
-def bucket(name_or_id, names):
-    """
-    Map YOLO class ID/label to either 'organism' or 'exuviae'.
-    Anything containing 'exuv' (case-insensitive) is mapped to exuviae.
-    """
+def bucket(cls_id, names):
+    """Map a YOLO class id to 'organism' or 'exuviae' (as in unified_classifier_eval.py)."""
     if isinstance(names, dict):
-        label = names.get(int(name_or_id), str(name_or_id))
-    elif isinstance(name_or_id, (int, np.integer)) and names is not None:
+        label = names.get(int(cls_id), str(cls_id))
+    elif names is not None:
         try:
-            label = names[int(name_or_id)]
+            label = str(names[int(cls_id)])
         except Exception:
-            label = str(name_or_id)
+            label = str(cls_id)
     else:
-        label = str(name_or_id)
-    return "exuviae" if "exuv" in str(label).lower() else "organism"
+        label = str(cls_id)
+    return "exuviae" if "exuv" in label.lower() else "organism"
 
 def _area(x1, y1, x2, y2):
-    """Axis-aligned bounding-box area."""
     return max(0.0, x2 - x1) * max(0.0, y2 - y1)
 
 def _iou_boxes(b1, b2):
@@ -196,36 +220,10 @@ def _iou_boxes(b1, b2):
         return 0.0
     x1, y1, x2, y2 = b1
     X1, Y1, X2, Y2 = b2
-    ix1, iy1 = max(x1, X1), max(y1, Y1)
-    ix2, iy2 = min(x2, X2), min(y2, Y2)
-    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
-    inter = iw * ih
+    ix1, iy1, ix2, iy2 = max(x1, X1), max(y1, Y1), min(x2, X2), min(y2, Y2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
     union = _area(*b1) + _area(*b2) - inter + 1e-9
     return float(inter / union)
-
-def _clip(b, w, h):
-    """Clip a box to [0,w-1] x [0,h-1]."""
-    if not b:
-        return None
-    x1, y1, x2, y2 = b
-    x1 = max(0.0, min(float(x1), w - 1))
-    y1 = max(0.0, min(float(y1), h - 1))
-    x2 = max(0.0, min(float(x2), w - 1))
-    y2 = max(0.0, min(float(y2), h - 1))
-    if x2 <= x1 or y2 <= y1:
-        return None
-    return [x1, y1, x2, y2]
-
-def _center(b):
-    """Return box center (cx, cy)."""
-    if not b:
-        return None
-    x1, y1, x2, y2 = b
-    return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
-
-def _norm(v, d):
-    """Normalize coordinate v by dimension d to [0,1]."""
-    return float(v / (d + 1e-9))
 
 def _b64_png_from_mask(mask_bool: np.ndarray, color=(0, 153, 255, 115)) -> str:
     """Encode a boolean mask into a colored RGBA PNG (base64)."""
@@ -247,27 +245,21 @@ def _mask_bbox(mask_bool: np.ndarray) -> Optional[List[float]]:
     y1, y2 = float(ys.min()), float(ys.max())
     return [x1, y1, x2 + 1.0, y2 + 1.0]
 
-def _filter_cross_overlap(dets_by_cls, thr=0.5):
-    """
-    Soft cross-class NMS:
-    - if organism and exuviae boxes overlap > thr, keep only the one with higher confidence.
-    """
-    orgs = dets_by_cls.get("organism", [])
-    exus = dets_by_cls.get("exuviae", [])
-    keep_orgs, keep_exus = [], []
+def _filter_cross_overlap(dets, thr=0.5):
+    """Cross-class NMS: if an organism and an exuviae box overlap > thr, keep the more confident one."""
+    orgs, exus = dets.get("organism", []), dets.get("exuviae", [])
+    keep_orgs = [o for o in orgs if not any(_iou_boxes(o["box"], e["box"]) > thr and e["conf"] > o["conf"] for e in exus)]
+    keep_exus = [e for e in exus if not any(_iou_boxes(e["box"], o["box"]) > thr and o["conf"] > e["conf"] for o in orgs)]
+    dets["organism"], dets["exuviae"] = keep_orgs, keep_exus
 
-    for o in orgs:
-        if any(_iou_boxes(o["box"], e["box"]) > thr and e["conf"] > o["conf"] for e in exus):
-            continue
-        keep_orgs.append(o)
-
-    for e in exus:
-        if any(_iou_boxes(e["box"], o["box"]) > thr and o["conf"] > e["conf"] for o in orgs):
-            continue
-        keep_exus.append(e)
-
-    dets_by_cls["organism"] = keep_orgs
-    dets_by_cls["exuviae"] = keep_exus
+def _best(dets):
+    """Most confident organism / exuviae box (or None)."""
+    best, best_conf = {"organism": None, "exuviae": None}, {"organism": -1.0, "exuviae": -1.0}
+    for k in best:
+        for d in dets[k]:
+            if d["conf"] > best_conf[k]:
+                best_conf[k], best[k] = d["conf"], d["box"]
+    return best["organism"], best["exuviae"]
 
 def _box_to_mask(box, h, w) -> np.ndarray:
     """Convert a single box into a boolean mask."""
@@ -282,80 +274,79 @@ def _box_to_mask(box, h, w) -> np.ndarray:
     m[y1:y2, x1:x2] = True
     return m
 
-def build_features(pil: Image.Image, W: int, H: int, best: dict, taxon_id):
-    """
-    Build feature vector for XGBoost from best organism/exuviae boxes
-    and image-level statistics.
-    """
-    f = {n: -1.0 for n in TRAIN_FEATURES}
-    b_o = _clip(best.get("organism"), W, H)
-    b_e = _clip(best.get("exuviae"), W, H)
-
-    # IoU between organism and exuviae
-    f["box_overlap"] = _iou_boxes(b_o, b_e) if (b_o and b_e) else 0.0
-
-    cx_o = cy_o = cx_e = cy_e = None
-    if b_o:
-        cx_o, cy_o = _center(b_o)
-        f["x_organism"] = _norm(cx_o, W)
-        f["y_organism"] = _norm(cy_o, H)
-    if b_e:
-        cx_e, cy_e = _center(b_e)
-        f["x_exuviae"] = _norm(cx_e, W)
-        f["y_exuviae"] = _norm(cy_e, H)
-
-    # Distance between centroids (in normalized coordinates)
-    f["dist_centroids"] = float(
-        math.hypot(f["x_organism"] - f["x_exuviae"], f["y_organism"] - f["y_exuviae"])
-    ) if (cx_o is not None and cx_e is not None) else 1.0
-
-    # Relative height of exuviae box
-    f["h_exuviae"] = _norm((b_e[3] - b_e[1]), H) if b_e else 0.0
-
-    # Organism color / gray stats
+def taxon_group_from_id(taxon_id):
     try:
-        if b_o:
-            x1, y1, x2, y2 = map(int, b_o)
-            crop = pil.crop((x1, y1, x2, y2))
-            stat_rgb = ImageStat.Stat(crop)
-            mean_g = (stat_rgb.mean[1] if len(stat_rgb.mean) >= 2 else 0.0) / 255.0
-            gray = crop.convert("L")
-            stat_g = ImageStat.Stat(gray)
-            mean_gray = (stat_g.mean[0] if stat_g.mean else 0.0) / 255.0
-            f["org_mean_g"] = float(mean_g)
-            f["org_mean_gray"] = float(mean_gray)
-        else:
-            f["org_mean_g"] = 0.0
-            f["org_mean_gray"] = 0.0
+        if taxon_id is None or str(taxon_id).strip() == "":
+            return None
+        return TAXON_ID_TO_GROUP.get(int(taxon_id))
+    except Exception:
+        return None
+
+def build_features(box_o, box_e, pil_img, taxon_group):
+    """Identical to build_features() in scripts/pipeline/unified_classifier_eval.py:
+    raw pixel coordinates (box top-left), exuviae height and centroid distance in
+    pixels, organism mean G / gray on 0-255, -1 for features of a missing box,
+    plus organism_detected / exuviae_detected flags."""
+    f = {n: -1.0 for n in STAGE_FEATURES}
+    f["organism_detected"] = 1.0 if box_o else 0.0
+    f["exuviae_detected"] = 1.0 if box_e else 0.0
+    if box_o:
+        f["x_organism"], f["y_organism"] = box_o[0], box_o[1]
+    if box_e:
+        f["x_exuviae"], f["y_exuviae"], f["h_exuviae"] = box_e[0], box_e[1], box_e[3] - box_e[1]
+    f["box_overlap"] = _iou_boxes(box_o, box_e) if (box_o and box_e) else 0.0
+    if box_o and box_e:
+        cx_o, cy_o = (box_o[0] + box_o[2]) / 2, (box_o[1] + box_o[3]) / 2
+        cx_e, cy_e = (box_e[0] + box_e[2]) / 2, (box_e[1] + box_e[3]) / 2
+        f["dist_centroids"] = math.hypot(cx_o - cx_e, cy_o - cy_e)
+    try:
+        if box_o and pil_img is not None:
+            x1, y1, x2, y2 = [int(round(v)) for v in box_o]
+            x1, y1 = max(0, x1), max(0, y1)
+            x2, y2 = min(pil_img.width, x2), min(pil_img.height, y2)
+            if x2 > x1 and y2 > y1:
+                crop = pil_img.crop((x1, y1, x2, y2))
+                f["org_mean_g"] = ImageStat.Stat(crop).mean[1]
+                f["org_mean_gray"] = ImageStat.Stat(crop.convert("L")).mean[0]
     except Exception:
         pass
+    for g in VALID_TAXON_GROUPS:
+        f[f"taxon_group_{g}"] = 1.0 if taxon_group == g else 0.0
+    return {k: (-1.0 if v is None or (isinstance(v, float) and (np.isnan(v) or np.isinf(v))) else v) for k, v in f.items()}
 
-    # One-hot taxon group
-    f["taxon_group_Crustacea"] = 0.0
-    f["taxon_group_Hexapoda"] = 0.0
-    f["taxon_group_Chelicerata"] = 0.0
-    f["taxon_group_Myriapoda"] = 0.0
-    try:
-        tid = int(taxon_id) if (taxon_id is not None and str(taxon_id) != "") else None
-        if tid == 0:
-            f["taxon_group_Crustacea"] = 1.0
-        elif tid == 1:
-            f["taxon_group_Hexapoda"] = 1.0
-        elif tid == 2:
-            f["taxon_group_Chelicerata"] = 1.0
-        elif tid == 3:
-            f["taxon_group_Myriapoda"] = 1.0
-    except Exception:
-        pass
+def detect_standard(pil):
+    """Primary pass: whole-image YOLO."""
+    kw = dict(imgsz=IMG_SIZE, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD, device=DEVICE, verbose=False)
+    if USE_AMP:
+        with torch.autocast(device_type="cuda", dtype=torch.float16):
+            r = yolo.predict(pil, **kw)[0]
+    else:
+        r = yolo.predict(pil, **kw)[0]
+    names = model_names(yolo)
+    dets = {"organism": [], "exuviae": []}
+    if r.boxes is not None:
+        for (x1, y1, x2, y2), c, p in zip(r.boxes.xyxy.cpu().numpy(),
+                                          r.boxes.cls.cpu().numpy().astype(int),
+                                          r.boxes.conf.cpu().numpy()):
+            dets[bucket(c, names)].append({"box": [float(x1), float(y1), float(x2), float(y2)], "conf": float(p)})
+    _filter_cross_overlap(dets, IOU_CROSS_NMS)
+    return dets
 
-    # Flag: only exuviae present, no organism
-    f["only_exuviae"] = 1.0 if (b_e is not None and b_o is None) else 0.0
-
-    # Clean NaNs / infs
-    for k, v in f.items():
-        if v is None or (isinstance(v, float) and (np.isnan(v) or np.isinf(v))):
-            f[k] = -1.0
-    return f
+def detect_rescue(pil):
+    """Rescue pass: SAHI tiled inference at low confidence."""
+    r = get_sliced_prediction(
+        pil, rescue_model,
+        slice_height=RESCUE_SLICE, slice_width=RESCUE_SLICE,
+        overlap_height_ratio=RESCUE_OVERLAP, overlap_width_ratio=RESCUE_OVERLAP,
+        verbose=0,
+    )
+    dets = {"organism": [], "exuviae": []}
+    for p in r.object_prediction_list:
+        name = "exuviae" if "exuv" in p.category.name.lower() else "organism"
+        x1, y1, x2, y2 = p.bbox.to_xyxy()
+        dets[name].append({"box": [float(x1), float(y1), float(x2), float(y2)], "conf": float(p.score.value)})
+    _filter_cross_overlap(dets, IOU_CROSS_NMS)
+    return dets
 
 def _safe(obj):
     """Convert numpy types to native Python types for JSON serialization."""
@@ -376,25 +367,31 @@ def healthz():
     return jsonify({
         "ok": MODEL_OK,
         "device": DEVICE,
+        "model": os.path.basename(MODEL_PATH),
         "model_loaded": MODEL_OK,
+        "rescue_loaded": RESCUE_OK,
+        "stage_model": os.path.basename(STAGE_MODEL_PATH),
         "stage_model_loaded": STAGE_OK,
+        "stage_model_meta": _safe(STAGE_META),
         "segmentation_loaded": SEG_OK,
         "seg_backend": _fs_src,
         "fastsam_weights": FASTSAM_WEIGHTS,
         "error": LOAD_ERR if not MODEL_OK else None,
+        "rescue_error": RESCUE_ERR if not RESCUE_OK else None,
         "stage_error": STAGE_ERR if not STAGE_OK else None,
         "seg_error": SEG_ERR if not SEG_OK else None
     }), (200 if MODEL_OK else 500)
 
 @app.post("/predict_image")
 def predict_image():
-    """Main endpoint: YOLO detection + XGBoost stage + optional FastSAM segmentation."""
+    """Main endpoint: YOLO (+ SAHI rescue) + unified XGBoost stage + optional FastSAM masks."""
     if not MODEL_OK:
         return jsonify({"ok": False, "error": "YOLO not loaded"}), 500
     if "image" not in request.files:
         return jsonify({"ok": False, "error": "missing 'image' field"}), 400
 
     taxon_id = request.form.get("taxon_id")
+    taxon_group = taxon_group_from_id(taxon_id)
     use_seg = request.form.get("use_seg", "0").lower() in ("1", "true", "yes")
 
     f = request.files["image"]
@@ -405,130 +402,41 @@ def predict_image():
         pil = Image.open(io.BytesIO(f.read())).convert("RGB")
         W, H = pil.size
 
-        # ───────────── YOLO inference ─────────────
-        kw = dict(imgsz=IMG_SIZE, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD,
-                  device=DEVICE, verbose=False)
+        # ───────────── Detection: primary pass, then rescue only if empty ─────────────
         t0 = time.time()
-        if USE_AMP:
-            with torch.autocast(device_type="cuda", dtype=torch.float16):
-                res = yolo.predict(pil, **kw)
-        else:
-            res = yolo.predict(pil, **kw)
+        dets_by_cls = detect_standard(pil)
+        detection_pass = "standard"
+        best_org, best_exu = _best(dets_by_cls)
+        rescue_attempted = False
+        if best_org is None and best_exu is None and RESCUE_OK:
+            rescue_attempted = True
+            dets_by_cls = detect_rescue(pil)
+            best_org, best_exu = _best(dets_by_cls)
+            if best_org is not None or best_exu is not None:
+                detection_pass = "sahi_rescue"
         infer_ms = int((time.time() - t0) * 1000)
 
-        names = model_names(yolo)
-        dets_by_cls = {"organism": [], "exuviae": []}
-
-        r = res[0]
-        if r.boxes is not None:
-            xyxy = r.boxes.xyxy.cpu().numpy()
-            cls = r.boxes.cls.cpu().numpy().astype(int)
-            conf = r.boxes.conf.cpu().numpy()
-            for (x1, y1, x2, y2), c, p in zip(xyxy, cls, conf):
-                det = {"box": [float(x1), float(y1), float(x2), float(y2)],
-                       "conf": float(p)}
-                dets_by_cls[bucket(c, names)].append(det)
-
-        # Soft cross-class NMS
-        _filter_cross_overlap(dets_by_cls, IOU_CROSS_NMS)
-
-        # Best detection per class (for XGBoost and rules)
-        best = {"organism": None, "exuviae": None}
-        best_conf = {"organism": -1.0, "exuviae": -1.0}
-        for k in ("organism", "exuviae"):
-            for d in dets_by_cls[k]:
-                if d["conf"] > best_conf[k]:
-                    best_conf[k] = d["conf"]
-                    best[k] = d["box"]
-
-        # ───────────── Stage decision (rules + XGBoost + distance bias) ─────────────
-        stage_label = None
-        stage_confidence = None
-        stage_error = None
-        stage_rule = None
-        debug_feats = None
-
-        has_org = best.get("organism") is not None
-        has_exu = best.get("exuviae") is not None
-
-        try:
-            if has_exu and not has_org:
-                # Only exuviae → exuviae class
-                stage_label = IDX2LABEL[2]
-                stage_confidence = 1.0
-                stage_rule = "only_exuviae_forced_2"
-
-            elif has_org and not has_exu:
-                # Only organism → post-moult
-                stage_label = IDX2LABEL[0]
-                stage_confidence = 1.0
-                stage_rule = "only_organism_forced_0"
-
-            elif has_org and has_exu and STAGE_OK and stage_clf is not None:
-                # Both present → XGBoost + distance/size rules
-                feat = build_features(pil, W, H, best, taxon_id)
-                order = list(getattr(stage_clf, "feature_names_in_", TRAIN_FEATURES))
-                X = np.array([[float(feat.get(n, -1.0)) for n in order]], dtype=float)
-
-                if DEBUG_FEATURES:
-                    debug_feats = {
-                        "ordered": list(zip(order, X[0].tolist())),
-                        "missing": [n for n in order if n not in feat]
-                    }
-
-                # Box geometry for hard rule
-                b_o = _clip(best.get("organism"), W, H)
-                b_e = _clip(best.get("exuviae"), W, H)
-                iou = _iou_boxes(b_o, b_e)
-                area_o = _area(*b_o)
-                area_e = _area(*b_e)
-                area_ratio = (area_e / (area_o + 1e-9)) if area_o > 0 else 1.0
-
-                # Normalized centroid distance (0..1 along image diagonal)
-                dist_raw = float(feat.get("dist_centroids", 0.0))   # 0..~1.414
-                dist_norm = min(1.0, dist_raw / math.sqrt(2.0))    # 0..1
-
-                # Hard rule: far apart OR exuviae much smaller with almost no overlap → post-moult
-                if (dist_norm >= DIST_POST_HARD) or (iou <= OVERLAP_POST_MAX and area_ratio <= AREA_RATIO_POST):
-                    stage_label = IDX2LABEL[0]  # post-moult
-                    stage_confidence = float(max(0.75, 0.55 + 0.4 * dist_norm))
-                    stage_rule = "hard_post_by_distance_or_size"
-                else:
-                    # Distance-based bias on post vs moulting (indexes 0 and 1)
-                    d = max(0.0, min(1.0, dist_norm / max(1e-6, DIST_SCALE)))
-
-                    if hasattr(stage_clf, "predict_proba"):
-                        proba = stage_clf.predict_proba(X)[0]
-                        p0, p1 = float(proba[0]), float(proba[1])  # 0: post, 1: moulting
-
-                        p0_adj = p0 + ALPHA_DIST * d
-                        p1_adj = p1 + ALPHA_DIST * (1.0 - d)
-
-                        s = p0_adj + p1_adj + 1e-9
-                        p0_adj /= s
-                        p1_adj /= s
-
-                        idx01 = 0 if p0_adj >= p1_adj else 1
-                        stage_label = IDX2LABEL[idx01]
-                        stage_confidence = float(max(p0_adj, p1_adj))
-                    else:
-                        idx = int(stage_clf.predict(X)[0])
-                        # If model yields exuviae in the "both boxes" case, clamp to {post,moulting}
-                        if idx == 2:
-                            idx = 0 if d >= 0.5 else 1
-                        stage_label = IDX2LABEL[idx]
-                        stage_confidence = None
-
-                    stage_rule = "both_xgboost_clamped_0_1_with_distance_bias"
-
-            else:
-                # No boxes → no stage
-                stage_label = None
-                stage_confidence = None
-                stage_rule = "no_boxes_no_stage"
-
-        except Exception as e:
-            stage_error = str(e)
+        # ───────────── Stage: unified classifier on complete or partial evidence ─────────────
+        stage_label, stage_confidence, stage_error, debug_feats = None, None, None, None
+        if best_org is None and best_exu is None:
+            stage_rule = "no_detection"
+        else:
+            stage_rule = "classifier" if (best_org is not None and best_exu is not None) else (
+                "classifier_organism_only" if best_org is not None else "classifier_exuviae_only")
+            if detection_pass == "sahi_rescue":
+                stage_rule += "_rescued"
+            if STAGE_OK:
+                try:
+                    feat = build_features(best_org, best_exu, pil, taxon_group)
+                    X = pd.DataFrame([[float(feat.get(n, -1.0)) for n in STAGE_FEATURES]], columns=STAGE_FEATURES)
+                    proba = stage_clf.predict_proba(X)[0]
+                    idx = int(np.argmax(proba))
+                    stage_label = STAGE_CLASSES[idx]
+                    stage_confidence = float(proba[idx])
+                    if DEBUG_FEATURES:
+                        debug_feats = {"ordered": list(zip(STAGE_FEATURES, X.iloc[0].tolist()))}
+                except Exception as e:
+                    stage_error = str(e)
 
         # ───────────── Base detections for frontend ─────────────
         detections_out = []
@@ -538,6 +446,7 @@ def predict_image():
                     "cls": cls_name,
                     "conf": float(d["conf"]),
                     "box": [float(x) for x in d["box"]],
+                    "source": detection_pass,
                     "mask_png": None,
                     "quality": None
                 })
@@ -605,21 +514,25 @@ def predict_image():
         out = {
             "ok": True,
             "model": os.path.basename(MODEL_PATH),
+            "stage_model": os.path.basename(STAGE_MODEL_PATH),
             "device": DEVICE,
             "inference_ms": infer_ms,
             "image": {"width": int(W), "height": int(H)},
             "detections": _safe(detections_out),
+            "detection_pass": detection_pass,
+            "rescue_attempted": rescue_attempted,
+            "taxon_group": taxon_group,
             "use_seg": bool(use_seg),
             "segmentation_loaded": SEG_OK,
             "masks": masks_out,
             "stage": stage_label,
-            "stage_confidence": float(stage_confidence) if stage_confidence is not None else None,
-            "class_labels": IDX2LABEL,
+            "stage_confidence": stage_confidence,
+            "class_labels": STAGE_CLASSES,
             "stage_rule": stage_rule,
         }
         if stage_error or not STAGE_OK:
-            out["stage_error"] = (stage_error or "") + ("" if STAGE_OK else " | stage model not loaded")
-        if DEBUG_FEATURES and "feat" in locals():
+            out["stage_error"] = (stage_error or "") + ("" if STAGE_OK else f" | {STAGE_ERR}")
+        if DEBUG_FEATURES and debug_feats is not None:
             out["debug_features"] = _safe(debug_feats)
 
         return jsonify(out)

@@ -80,10 +80,32 @@ _cli.add_argument("--scale_pos_weight", type=float, default=None,
                         "Default: auto = count(moulting)/count(post-moult) in the augmented train set, "
                         "to counter the recall collapse on the minority class in partial-detection branches.")
 _cli.add_argument("--seed", type=int, default=42)
+_cli.add_argument("--split_csv", default=None,
+                   help="Train/val membership (observation_id, split). Default: data/master_split.csv. "
+                        "Used by cross_validate_pipeline.py to evaluate other folds with identical logic.")
+_cli.add_argument("--out_csv", default=None, help="Override the output CSV path.")
+_cli.add_argument("--oracle", action="store_true",
+                   help="Use the manually annotated boxes of the validation images instead of the detector "
+                        "(oracle-box reference for the unified classifier; no YOLO/SAHI needed).")
+_cli.add_argument("--save_model", default=None,
+                   help="Optional path: save the fitted unified classifier (joblib bundle with model, "
+                        "feature order, params, scale_pos_weight) so the backend can load exactly the "
+                        "classifier evaluated here.")
 _args = _cli.parse_args()
 
 YOLO_MODEL_PATH = Path(_args.model)
-OUT_CSV = BASE_DIR / "scripts" / "results" / f"unified_classifier_eval_{YOLO_MODEL_PATH.stem}_{_args.backend}.csv"
+# Output name encodes every option that changes the result, so runs of
+# different Table 3 configurations no longer overwrite each other.
+_suffix = "oracle" if _args.oracle else _args.backend
+if _args.rescue and not _args.oracle:
+    _suffix += "_rescue"
+if _args.scale_pos_weight is not None:
+    _suffix += f"_spw{_args.scale_pos_weight:g}"
+OUT_CSV = BASE_DIR / "scripts" / "results" / f"unified_classifier_eval_{YOLO_MODEL_PATH.stem}_{_suffix}.csv"
+if _args.out_csv:
+    OUT_CSV = Path(_args.out_csv)
+if _args.split_csv:
+    SPLIT_CSV = Path(_args.split_csv)
 
 SEED = _args.seed
 IOU_CROSS_NMS = 0.50
@@ -279,7 +301,8 @@ def score(df, pred_col):
 
 
 def main():
-    print(f"detector: {YOLO_MODEL_PATH.name}  backend={_args.backend}")
+    print(f"detector: {'ORACLE (annotated boxes)' if _args.oracle else YOLO_MODEL_PATH.name}  "
+          f"backend={_args.backend}  split={SPLIT_CSV}")
     df = pd.read_csv(FEATURES_CSV)
     split = pd.read_csv(SPLIT_CSV)
     both = df[(df["has_organism_box"] == 1) & (df["has_exuviae_box"] == 1) & (df["stage"] != "pre-moult")].copy()
@@ -300,12 +323,51 @@ def main():
     clf = XGBClassifier(**{**BEST_PARAMS, "scale_pos_weight": spw})
     clf.fit(X_train, y_train)
 
+    if _args.save_model:
+        import joblib
+        bundle = {
+            "model": clf,
+            "features": TRAIN_FEATURES,
+            "classes": ["moulting", "post-moult"],
+            "taxon_groups": VALID_TAXON_GROUPS,
+            "params": BEST_PARAMS,
+            "scale_pos_weight": spw,
+            "mask_frac": _args.mask_frac,
+            "seed": SEED,
+            "train_n_base": len(train_rows),
+            "train_n_augmented": len(X_train),
+            "detector": YOLO_MODEL_PATH.name,
+        }
+        Path(_args.save_model).parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(bundle, _args.save_model)
+        print(f"saved classifier -> {_args.save_model}")
+
     # Rescue pass: a SAHI fallback used ONLY when the primary backend (standard
     # single-shot YOLO, or a first SAHI pass) finds nothing at all on an image.
     # Cannot make an already-scored image worse -- those images are a
     # guaranteed-wrong no_detection otherwise. Lower conf / higher tile
     # overlap / bigger tiles than the primary SAHI pass to maximize recall on
     # the hardest images specifically.
+    if _args.oracle:
+        results = []
+        for _, row in val_rows.iterrows():
+            img_path = IMAGE_ROOT / row["stage"] / row["filename"]
+            if not img_path.exists():
+                continue
+            pil = Image.open(img_path).convert("RGB")
+            pred, branch = decide(gt_box(row, "organism"), gt_box(row, "exuviae"), clf, pil, row["taxon_group"])
+            results.append({"filename": row["filename"], "true_stage": row["stage"],
+                            "pred_detector": pred, "branch_detector": "oracle_" + branch})
+        out = pd.DataFrame(results)
+        OUT_CSV.parent.mkdir(parents=True, exist_ok=True)
+        out.to_csv(OUT_CSV, index=False)
+        print(f"saved -> {OUT_CSV}")
+        acc, macro_f1, rows = score(out, "pred_detector")
+        print(f"\n=== UNIFIED CLASSIFIER ORACLE BOXES — n={len(out)} ===  accuracy={acc:.3f}  macro_f1={macro_f1:.3f}")
+        for c, p, r, f1 in rows:
+            print(f"  {c}: precision={p:.3f} recall={r:.3f} f1={f1:.3f}")
+        return
+
     rescue_model = None
     if _args.rescue:
         from sahi import AutoDetectionModel
