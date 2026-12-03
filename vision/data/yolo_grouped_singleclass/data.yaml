@@ -1,4 +1,4 @@
-path: /sessions/festive-funny-carson/mnt/MoultGPT/vision/data/yolo_grouped_singleclass
+# 'path' omitted on purpose: Ultralytics resolves train/val relative to this file's folder
 train: images/train
 val: images/val
 

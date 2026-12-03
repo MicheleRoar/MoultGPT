@@ -30,9 +30,11 @@ Each YOLO training took ~22 min on the workstation GPU for the reference run.
 """
 
 import argparse
+import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import numpy as np
@@ -56,12 +58,26 @@ SEED = 42
 ap = argparse.ArgumentParser()
 ap.add_argument("--n_splits", type=int, default=5)
 ap.add_argument("--folds", type=str, default=None, help="Comma-separated subset of folds, e.g. 1,2")
-ap.add_argument("--device", default=os.getenv("YOLO_DEVICE", "0"), help="YOLO training device")
+ap.add_argument("--device", default=os.getenv("YOLO_DEVICE", "0"), help="Device for YOLO training and evaluation")
 ap.add_argument("--reuse_fold0", action="store_true",
                 help="Fold 0 is identical to master_split.csv: reuse yolo_detect_GROUPED_SPLIT.pt instead of retraining.")
 ap.add_argument("--skip_train", action="store_true", help="Reuse already trained fold detectors.")
+ap.add_argument("--trained_folds", type=str, default="",
+                help="Comma-separated folds whose detector finished training before the DONE marker existed "
+                     "(e.g. 1): their best.pt is reused instead of retraining.")
 ap.add_argument("--skip_eval", action="store_true")
+ap.add_argument("--model_name", default=None,
+                help="Detector to fine-tune in every fold (e.g. yolo11s.pt, yolo11m.pt). Default: the reference "
+                     "run's model (yolo11n.pt). All other hyperparameters stay those of the reference run.")
+ap.add_argument("--tag", default="",
+                help="Suffix for output folders (runs/cv_<tag>, results/cv_<tag>) so detector variants don't mix.")
+ap.add_argument("--batch", type=int, default=None,
+                help="Fixed YOLO batch size. The reference run used AutoBatch (-1), which picks the batch from the "
+                     "GPU memory that is free at that moment; fix it (fold 1 got 86 on a free GPU) so all folds train alike.")
 args = ap.parse_args()
+_SUFFIX = f"_{args.tag}" if args.tag else ""
+RESULTS_DIR = VISION_DIR / "scripts" / "results" / f"cv{_SUFFIX}"
+RUNS_DIR = VISION_DIR / "scripts" / "training" / "runs" / f"cv{_SUFFIX}"
 
 
 def has_box(row, prefix):
@@ -126,11 +142,14 @@ def train_yolo(fold_dir, k):
             "translate", "scale", "shear", "perspective", "flipud", "fliplr", "mosaic", "mixup",
             "copy_paste", "copy_paste_mode", "auto_augment", "erasing", "rect", "pretrained"]
     train_args = {k_: ref[k_] for k_ in keep if k_ in ref}
-    project = VISION_DIR / "scripts" / "training" / "runs" / "cv"
-    model = YOLO(ref.get("model", "yolo11n.pt"))
+    if args.batch is not None:
+        train_args["batch"] = args.batch
+    project = RUNS_DIR
+    model = YOLO(args.model_name or ref.get("model", "yolo11n.pt"))
     model.train(data=str(fold_dir / "data.yaml"), project=str(project), name=f"fold_{k}",
                 exist_ok=True, device=args.device, **train_args)
-    return project / f"fold_{k}"
+    batch_used = getattr(getattr(model, "trainer", None), "batch_size", None)
+    return project / f"fold_{k}", batch_used
 
 
 def detector_metrics(run_dir):
@@ -177,7 +196,24 @@ def main():
             sys.exit("fold 0 differs from master_split.csv, --reuse_fold0 would be wrong")
 
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    rows = []
+    CV_DIR.mkdir(parents=True, exist_ok=True)
+    lock = CV_DIR / ".lock"
+    if lock.exists():
+        try:
+            pid = int(lock.read_text().strip())
+            os.kill(pid, 0)
+            sys.exit(f"another cross-validation is running (pid {pid}); stop it first")
+        except (ValueError, ProcessLookupError, PermissionError):
+            pass
+    lock.write_text(str(os.getpid()))
+    trained_folds = {x.strip() for x in args.trained_folds.split(",") if x.strip()}
+    globals()["trained_folds"] = trained_folds
+    # keep rows of folds not recomputed in this invocation
+    per_fold_csv = RESULTS_DIR / "cv_per_fold.csv"
+    previous = pd.read_csv(per_fold_csv) if per_fold_csv.exists() else pd.DataFrame()
+    if len(previous):
+        previous = previous[~previous["fold"].isin(list(selected))]
+    rows = previous.to_dict("records")
     for k in selected:
         tr, va = folds[k]
         split = obs[["observation_id"]].copy()
@@ -189,35 +225,57 @@ def main():
         split.to_csv(split_csv, index=False)
         print(f"\n===== fold {k}: train_obs={len(tr)} val_obs={len(va)} =====")
 
-        if args.reuse_fold0 and k == 0:
+        if args.reuse_fold0 and k == 0 and not args.model_name and not args.tag:
             model_path, run_dir = REF_MODEL, REF_ARGS.parent
         else:
-            run_dir = VISION_DIR / "scripts" / "training" / "runs" / "cv" / f"fold_{k}"
-            if not args.skip_train:
+            run_dir = RUNS_DIR / f"fold_{k}"
+            already = (run_dir / "DONE").exists() or (str(k) in trained_folds and (run_dir / "weights" / "best.pt").exists())
+            if not args.skip_train and not already:
+                if run_dir.exists():
+                    # Incomplete/aborted training: ultralytics would append to its results.csv, so move it aside
+                    # (nothing is deleted).
+                    aside = run_dir.with_name(f"fold_{k}_aborted_{time.strftime('%Y%m%d_%H%M%S')}")
+                    run_dir.rename(aside)
+                    print(f"moved incomplete run -> {aside}")
                 n, missing = build_yolo_fold(df, split, fold_dir)
                 print(f"yolo dataset: images={n} missing={missing}")
-                run_dir = train_yolo(fold_dir, k)
+                run_dir, batch_used = train_yolo(fold_dir, k)
+                (run_dir / "DONE").write_text(json.dumps({
+                    "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "model": args.model_name or "reference (yolo11n.pt)",
+                    "batch": batch_used,
+                }))
+            elif already:
+                print(f"reusing trained detector {run_dir / 'weights' / 'best.pt'}")
             model_path = run_dir / "weights" / "best.pt"
         det = detector_metrics(run_dir)
+        det["det_model"] = args.model_name or "yolo11n.pt"
+        det["det_batch"] = None
+        if (run_dir / "DONE").exists():
+            try:
+                det["det_batch"] = json.loads((run_dir / "DONE").read_text()).get("batch")
+            except ValueError:
+                pass
 
         if args.skip_eval:
             continue
         for cond, extra in (("pipeline", ["--backend", "standard", "--rescue"]), ("oracle", ["--oracle"])):
             out_csv = RESULTS_DIR / f"fold_{k}_{cond}.csv"
             cmd = [sys.executable, str(EVAL_SCRIPT), "--model", str(model_path), "--split_csv", str(split_csv),
-                   "--out_csv", str(out_csv)] + extra
+                   "--out_csv", str(out_csv), "--device", str(args.device)] + extra
             print(" ".join(cmd))
             subprocess.run(cmd, check=True, cwd=VISION_DIR)
             rows.append({"fold": k, "condition": cond, "val_obs": len(va), **det, **class_metrics(out_csv)})
-        pd.DataFrame(rows).to_csv(RESULTS_DIR / "cv_per_fold.csv", index=False)
+        pd.DataFrame(rows).sort_values(["fold", "condition"]).to_csv(per_fold_csv, index=False)
 
+    lock.unlink(missing_ok=True)
     if not rows:
         return
-    per = pd.DataFrame(rows)
-    per.to_csv(RESULTS_DIR / "cv_per_fold.csv", index=False)
+    per = pd.DataFrame(rows).sort_values(["fold", "condition"])
+    per.to_csv(per_fold_csv, index=False)
     summary = []
     metric_cols = [c for c in per.columns if c not in ("fold", "condition", "val_obs", "n", "correct", "unresolved",
-                                                        "det_best_epoch", "det_epochs_run")]
+                                                        "det_best_epoch", "det_epochs_run", "det_model", "det_batch")]
     for cond, g in per.groupby("condition"):
         s = {"condition": cond, "folds": len(g), "n_total": int(g["n"].sum())}
         for c in metric_cols:

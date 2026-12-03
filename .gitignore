@@ -148,6 +148,17 @@ vision/data/yolo_grouped_singleclass/*.cache
 # Vision — Auto-generated CSVs & arrays
 #######################################
 vision/data/*.csv
+!vision/data/annotated_features.csv
+!vision/data/master_split.csv
+vision/data/inat_raw/*.csv
+!vision/data/inat_raw/inat_dataset.csv
+!vision/data/inat_raw/inat_attribution.csv
+# cross-validation folds: keep the split files, not the generated YOLO/COCO copies of the images
+vision/data/cv/fold_*/*
+!vision/data/cv/fold_*/split.csv
+vision/data/cv_hybrid/
+vision/data/cv_imagecls/
+vision/data/detbench/
 vision/data/*.npy
 vision/data/*.npz
 vision/data/*.txt
@@ -160,6 +171,15 @@ vision/scripts/training/runs/
 vision/scripts/results/*
 !vision/scripts/results/classifier_benchmark_summary_OFFICIAL_SPLIT.csv
 !vision/scripts/results/xgboost_OFFICIAL_SPLIT_13feat_params.json
+# per-image predictions and statistics of every experiment reported in the paper
+!vision/scripts/results/*.csv
+!vision/scripts/results/cv/
+!vision/scripts/results/cv_detbench/
+!vision/scripts/results/cv_hybrid/
+!vision/scripts/results/cv_imagecls/
+!vision/scripts/results/cv_stats/
+# pretrained weights downloaded by the scripts (released on Zenodo, not in git)
+vision/scripts/**/*.pt
 
 #######################################
 # Vision — Frontend (React)
@@ -206,3 +226,6 @@ llm/backend/data/papers_pdf/
 #######################################
 llm/tools/grobid/
 
+
+# generated per-fold dataset configs (absolute paths, rebuilt by the scripts)
+vision/data/cv/fold_*/data.yaml

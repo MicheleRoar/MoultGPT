@@ -106,11 +106,12 @@ Open **http://localhost:8080**. The gateway defaults to proxying
      - exuvia detected, no organism → `exuviae` (rule)
      - organism detected, no exuvia → `post-moult` (rule)
      - both detected → `XGBoost` predicts `moulting` vs. `post-moult`
-   - `XGBoost` was selected over Logistic Regression, SVM (RBF), and Random
-     Forest after a 4-model benchmark on held-out validation data (macro F1
-     0.870 vs. 0.862 / 0.824 / 0.804 respectively); see
-     `vision/scripts/results/classifier_benchmark_summary_OFFICIAL_SPLIT.csv`
-     and the accompanying paper for the full comparison and methodology.
+   - `XGBoost` was compared with Logistic Regression, SVM (RBF), and Random
+     Forest during an earlier model-selection stage on annotated boxes
+     (`vision/scripts/results/classifier_benchmark_summary_OFFICIAL_SPLIT.csv`,
+     S1 Table of the paper); its hyperparameters were then fixed for all
+     experiments. The cross-validated results of the paper are described in
+     "Reproducing the paper results" below.
    - Weights ship in the repo directly (small enough for plain git, no LFS
      needed): `vision/models/xgboost_stage.pkl` + `vision/models/label_encoder.pkl`.
 
@@ -215,7 +216,7 @@ Open **http://localhost:8080**. The gateway defaults to proxying
 7. **Feedback → preference data → DPO**
    - `/feedback` endpoint
      - Stores per-query feedback (model_id, 👍/👎 rating, optional comment) in `llm/backend/feedback/feedback.jsonl`. The unified demo's feedback buttons (`frontend/index.html`) are what actually populate this outside of manual testing.
-   - `llm/finetuning/`
+   - `llm/finetuning/` — **experimental, not used for any result reported in the paper**
      - Local PEFT/LoRA (optionally QLoRA) fine-tuning track for an open-weight base model (originally Mistral-7B-Instruct), kept deliberately separate from the deployed remote-API path: `train_lora.py` (configurable hyperparameters, held-out eval split with loss/perplexity, optional W&B/MLflow tracking, per-run config dump for reproducibility), `serve_vllm.py` (vLLM-based local serving of the adapter, output-compatible with `eval/compare_models.py` so the local fine-tune can be benchmarked against the remote models on identical papers/queries), and `accelerate_config.yaml` for multi-GPU/FSDP training. Not the current production path — the live API intentionally calls remote providers for cost/latency reasons — but it is what you'd reach for if data sovereignty or full model control mattered more than they do for this particular demo (see the note on this trade-off further down).
      - `feedback_to_preferences.py` turns `feedback.jsonl` into DPO-style `{prompt, chosen, rejected}` pairs by grouping same-prompt entries with opposite ratings — the data-collection UI and the preference-optimization script are meant to be one loop, not two unrelated features.
      - `train_dpo.py` runs preference optimization (`trl.DPOTrainer` + a fresh LoRA adapter on top of the SFT one) on those pairs. Refuses to start below `--min_pairs` (default 8) rather than quietly overfitting to a handful of ratings.
@@ -226,6 +227,38 @@ Open **http://localhost:8080**. The gateway defaults to proxying
    - `evaluate_retrieval.py` actually runs all of this against this repo's own paper corpus (`llm/finetuning/papers/*.tei.xml`, extracted via `pipeline.parser.tei_to_text` — no GROBID service needed) and writes real, reproducible numbers to `eval_results.md`: on 5 hand-written queries with keyword-verified expected content, the production ontology method hit 4/5 and the new TF-IDF retriever hit 5/5 — with an honest discussion of why that specific comparison favors a query-aware method by construction, and what it doesn't prove. See `llm/retrieval/README.md`.
    - Not yet wired into `/query`'s live path — see that file's "Status" section for what's actually validated vs. implemented-but-unverified (`mistral-embed` needs a real API key to check).
 
+
+---
+
+## 📄 Reproducing the paper results
+
+All vision results of the paper are obtained in **observation-grouped five-fold
+cross-validation** (610 iNaturalist observations; 624 held-out images with both
+an organism and an exuvia box, labelled moulting or post-moult). All commands run
+from `vision/`; per-image predictions of every experiment are versioned in
+`vision/scripts/results/`, so the statistics can be recomputed without a GPU.
+
+| Step | Command | Output |
+|---|---|---|
+| Folds + reference pipeline (YOLO11n) | `python scripts/pipeline/cross_validate_pipeline.py --reuse_fold0` | `data/cv/fold_k/split.csv`, `scripts/results/cv/` |
+| Detector benchmark (7 strategies, inner validation for checkpoint selection) | `python scripts/pipeline/detector_benchmark.py --methods yolo11n,yolo11s,yolo11m,tiled,singleclass,rtdetr,rfdetr --device 0` | `scripts/results/cv_detbench/` |
+| Whole-image baselines (BioCLIP-2 probe, fine-tuned CNN) | `python scripts/pipeline/image_level_baseline.py --methods bioclip,cnn_iv --device 0` | `scripts/results/cv_imagecls/` |
+| Hybrid geometry–appearance classifier (final pipeline: RF-DETR + hybrid) | `python scripts/pipeline/hybrid_classifier_cv.py --detectors rfdetr,rtdetr,yolo11n,oracle --device 0` | `scripts/results/cv_hybrid/` |
+| Confidence intervals and paired comparisons (cluster bootstrap) | `python scripts/eval/bootstrap_ci.py --n_boot 5000` | `scripts/results/cv_stats/` |
+| Ablation of pipeline components (fold 0) | `python scripts/pipeline/unified_classifier_eval.py --backend standard --rescue` (and the variants listed in the script docstring) | `scripts/results/unified_classifier_eval_*.csv` |
+
+`run_experiments.sh`, `run_round2.sh` and `run_round3.sh` chain these steps in
+the order in which they were run; each refuses to start if another experiment
+script or GPU process is running.
+
+Not in git (archived on Zenodo, see the paper's Data Availability statement):
+images, trained checkpoints, BioCLIP-2 embeddings, and the compiled taxonomy
+lookup. Image attribution (observation, creator, licence) is in
+`vision/data/inat_raw/inat_attribution.csv`.
+
+`llm/eval/trait_extraction/` contains a preliminary field-level comparison of
+extracted traits with MoultDB annotations, run with an earlier setup; it is not
+part of the results reported in the paper.
 
 ---
 

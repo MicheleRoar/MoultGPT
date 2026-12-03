@@ -63,7 +63,9 @@ _cli.add_argument("--imgsz", type=int, default=1024, help="Inference imgsz (stan
 _cli.add_argument("--slice", type=int, default=640, help="Slice height/width (sahi backend).")
 _cli.add_argument("--overlap", type=float, default=0.2, help="Slice overlap (sahi backend).")
 _cli.add_argument("--sahi_conf", type=float, default=0.25, help="Conf threshold (sahi backend).")
-_cli.add_argument("--device", default="cpu", help="Device for sahi backend.")
+_cli.add_argument("--device", default="cpu",
+                   help="Device for every model in the run (standard YOLO, SAHI, rescue), e.g. cpu or 0. "
+                        "Must be the same for all of them: loading a model on cpu hides the GPU for the whole process.")
 _cli.add_argument("--rescue", action="store_true",
                    help="SAHI backend only: if the first pass finds nothing at all, retry once with a "
                         "lower confidence threshold, higher tile overlap, and bigger tiles. Only fires on "
@@ -94,6 +96,8 @@ _cli.add_argument("--save_model", default=None,
 _args = _cli.parse_args()
 
 YOLO_MODEL_PATH = Path(_args.model)
+# SAHI expects "cuda:N" / "cpu"; ultralytics accepts "N" too.
+SAHI_DEVICE = f"cuda:{_args.device}" if str(_args.device).isdigit() else _args.device
 # Output name encodes every option that changes the result, so runs of
 # different Table 3 configurations no longer overwrite each other.
 _suffix = "oracle" if _args.oracle else _args.backend
@@ -247,7 +251,7 @@ def build_augmented_training_set(train_rows, rng):
 
 
 def detect_standard(yolo, names, pil):
-    r = yolo.predict(pil, imgsz=_args.imgsz, conf=_args.conf, iou=_args.iou, verbose=False)[0]
+    r = yolo.predict(pil, imgsz=_args.imgsz, conf=_args.conf, iou=_args.iou, device=_args.device, verbose=False)[0]
     dets = {"organism": [], "exuviae": []}
     if r.boxes is not None:
         for (x1, y1, x2, y2), c, p in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.cls.cpu().numpy().astype(int), r.boxes.conf.cpu().numpy()):
@@ -373,7 +377,7 @@ def main():
         from sahi import AutoDetectionModel
         rescue_model = AutoDetectionModel.from_pretrained(
             model_type="ultralytics", model_path=str(YOLO_MODEL_PATH),
-            confidence_threshold=_args.rescue_conf, device=_args.device,
+            confidence_threshold=_args.rescue_conf, device=SAHI_DEVICE,
         )
         print(f"rescue pass enabled: conf={_args.rescue_conf} overlap={_args.rescue_overlap} slice={_args.rescue_slice}")
 
@@ -412,7 +416,7 @@ def main():
         from sahi import AutoDetectionModel
         detection_model = AutoDetectionModel.from_pretrained(
             model_type="ultralytics", model_path=str(YOLO_MODEL_PATH),
-            confidence_threshold=_args.sahi_conf, device=_args.device,
+            confidence_threshold=_args.sahi_conf, device=SAHI_DEVICE,
         )
         for _, row in val_rows.iterrows():
             img_path = IMAGE_ROOT / row["stage"] / row["filename"]
