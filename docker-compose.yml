@@ -3,7 +3,7 @@
 # Brings up all four services the demo needs:
 #   - grobid          : official image, only needed for DOI/PDF -> text
 #   - llm-backend      : Flask API, port 5002 (calls remote LLM providers)
-#   - vision-backend   : Flask API, port 5001 (YOLO + XGBoost, CPU)
+#   - vision-backend   : Flask API, port 5001 (RF-DETR + BioCLIP-2 + XGBoost, CPU)
 #   - gateway          : the unified demo (frontend/), port 8080 — serves
 #                        frontend/index.html and reverse-proxies to the two
 #                        backends above over the internal compose network,

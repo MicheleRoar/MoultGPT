@@ -1,18 +1,21 @@
-# app.py — MoultVision backend (YOLO + conditional SAHI rescue + unified XGBoost + FastSAM)
+# app.py — MoultVision backend (RF-DETR + tiled rescue + hybrid geometry/appearance XGBoost + FastSAM)
 #
-# Stage pipeline = the final configuration evaluated in the paper (Section 5.2,
-# Table 3, last row) and in scripts/pipeline/unified_classifier_eval.py with
-# `--backend standard --rescue`:
-#   1. standard whole-image YOLO inference (grouped-split detector);
-#   2. if it returns no organism AND no exuviae box -> one SAHI tiled pass at
-#      low confidence (rescue);
-#   3. best organism / exuviae box -> features -> unified class-weighted
-#      XGBoost (moulting vs post-moult), also for organism-only or
-#      exuviae-only evidence;
+# Stage pipeline = the final pipeline of the paper ("RF-DETR + hybrid classifier"),
+# evaluated in scripts/pipeline/detector_benchmark.py (detection, rescue) and
+# scripts/pipeline/hybrid_classifier_cv.py (variant hybrid_full):
+#   1. RF-DETR on the whole image (confidence 0.35);
+#   2. if it returns no organism AND no exuviae box -> the same detector on
+#      900 px tiles (overlap 0.35) + the whole image at confidence 0.10, merged
+#      by class-wise NMS (rescue);
+#   3. most confident organism / exuviae box -> geometric features
+#      + BioCLIP-2 P(post-moult) of the whole image, the organism crop and the
+#      exuviae crop (-1 for a missing box) -> class-weighted XGBoost
+#      (moulting vs post-moult), also for organism-only or exuviae-only evidence;
 #   4. no box after both passes -> no stage (unresolved).
-# Feature computation, detection filtering and default thresholds are copied
-# from unified_classifier_eval.py and MUST stay identical to it; otherwise the
-# demo no longer runs the evaluated pipeline.
+# Detection, filtering and features are copied from the evaluation scripts and
+# MUST stay identical to them: scripts/eval/check_backend_parity.py verifies it
+# image by image against the cross-validated predictions.
+# Models: scripts/training/train_final_models.py --fold all.
 # FastSAM masks are for visualisation only and never affect the stage.
 import os, io, time, platform, math, base64
 from typing import List, Optional
@@ -23,40 +26,32 @@ from PIL import Image, ImageStat
 import numpy as np
 import pandas as pd
 import torch
-from ultralytics import YOLO
 import joblib
 
 # ───────────────────────── Config ─────────────────────────
 PORT             = int(os.getenv("PORT", 5001))
-MODEL_PATH       = os.getenv("MODEL_PATH", "./models/yolo_detect_GROUPED_SPLIT.pt")
-STAGE_MODEL_PATH = os.getenv("STAGE_MODEL_PATH", "./models/xgboost_unified_weighted.pkl")
-FASTSAM_WEIGHTS  = os.getenv("FASTSAM_WEIGHTS", "./models/FastSAM-x.pt")
+# default model folder: vision/models, resolved from this file (works from any working directory)
+MODELS_DIR       = os.getenv("MODELS_DIR", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "models"))
+STAGE_MODEL_PATH = os.getenv("STAGE_MODEL_PATH", os.path.join(MODELS_DIR, "stage_hybrid.pkl"))
+# detector weights: DETECTOR_WEIGHTS, else the path stored in the stage bundle (relative to its folder)
+DETECTOR_WEIGHTS = os.getenv("DETECTOR_WEIGHTS", "")
+DETECTOR_TYPE    = os.getenv("DETECTOR_TYPE", "rfdetr")      # rfdetr | yolo | rtdetr
+FASTSAM_WEIGHTS  = os.getenv("FASTSAM_WEIGHTS", os.path.join(MODELS_DIR, "FastSAM-x.pt"))
 
-# Primary pass (same defaults as unified_classifier_eval.py, standard backend)
+# Primary pass and rescue (same values as detector_benchmark.py)
 CONF_THRESHOLD = float(os.getenv("CONF_THRESHOLD", 0.35))
-IOU_THRESHOLD  = float(os.getenv("IOU_THRESHOLD", 0.45))
-IMG_SIZE       = int(os.getenv("IMG_SIZE", "1024"))
+IMG_SIZE       = int(os.getenv("IMG_SIZE", "1024"))          # ultralytics detectors and FastSAM only
 IOU_CROSS_NMS  = float(os.getenv("IOU_CROSS_NMS", "0.50"))
-
-# Rescue pass (paper Section 3.7: conf 0.10, overlap 0.35, slice 900)
 RESCUE_ENABLED = os.getenv("RESCUE_ENABLED", "1").lower() in ("1", "true", "yes")
 RESCUE_CONF    = float(os.getenv("RESCUE_CONF", 0.10))
 RESCUE_OVERLAP = float(os.getenv("RESCUE_OVERLAP", 0.35))
 RESCUE_SLICE   = int(os.getenv("RESCUE_SLICE", 900))
+RESCUE_NMS     = 0.5
 
 REQ_CUDA       = os.getenv("USE_CUDA", "auto").lower()
 REQ_MPS        = os.getenv("USE_MPS",  "auto").lower()
 DEBUG_FEATURES = os.getenv("DEBUG_FEATURES", "0").lower() in ("1", "true", "yes")
 
-# Fallbacks, only used if the classifier bundle does not carry them
-DEFAULT_FEATURES = [
-    "box_overlap", "dist_centroids", "x_organism", "y_organism",
-    "x_exuviae", "y_exuviae", "h_exuviae",
-    "org_mean_g", "org_mean_gray",
-    "taxon_group_Crustacea", "taxon_group_Hexapoda",
-    "taxon_group_Chelicerata", "taxon_group_Myriapoda",
-    "organism_detected", "exuviae_detected",
-]
 DEFAULT_CLASSES = ["moulting", "post-moult"]
 VALID_TAXON_GROUPS = ["Chelicerata", "Crustacea", "Hexapoda", "Myriapoda"]
 # taxon_id sent by both frontends (frontend/index.html, vision/frontend)
@@ -76,141 +71,148 @@ def pick_device() -> str:
     return "cpu"
 
 DEVICE = pick_device()
-USE_AMP = DEVICE == "cuda"
 
 # ───────────────────────── App ─────────────────────────
 app = Flask(__name__)
 CORS(app, resources={r"/*": {"origins": "*"}})
 
-# ─────────────────────── YOLO load ───────────────────────
-MODEL_OK, LOAD_ERR = False, None
-try:
-    yolo = YOLO(MODEL_PATH)
-    try:
-        yolo.to(DEVICE)
-    except Exception:
-        # On CPU-only environments this may fail, but the model still works
-        pass
-    MODEL_OK = True
-except Exception as e:
-    LOAD_ERR = str(e)
-
-# ─────────────────────── SAHI rescue load ───────────────────────
-RESCUE_OK, RESCUE_ERR, rescue_model = False, None, None
-if RESCUE_ENABLED and MODEL_OK:
-    try:
-        from sahi import AutoDetectionModel
-        from sahi.predict import get_sliced_prediction
-        rescue_model = AutoDetectionModel.from_pretrained(
-            model_type="ultralytics", model_path=MODEL_PATH,
-            confidence_threshold=RESCUE_CONF, device=DEVICE,
-        )
-        RESCUE_OK = True
-    except Exception as e:
-        RESCUE_ERR = f"Cannot load SAHI rescue: {e}"
-elif not RESCUE_ENABLED:
-    RESCUE_ERR = "disabled (RESCUE_ENABLED=0)"
-
-# ───────────────────── Unified XGBoost load ─────────────────────
+# ───────────────────── Stage classifier bundle ─────────────────────
 STAGE_OK, STAGE_ERR = False, None
-stage_clf, STAGE_FEATURES, STAGE_CLASSES, STAGE_META = None, DEFAULT_FEATURES, DEFAULT_CLASSES, {}
+stage_clf, STAGE_FEATURES, STAGE_CLASSES, PROBES, BUNDLE = None, [], DEFAULT_CLASSES, {}, {}
 try:
-    bundle = joblib.load(STAGE_MODEL_PATH)
-    if not isinstance(bundle, dict) or "model" not in bundle:
-        raise ValueError("expected a bundle saved by unified_classifier_eval.py --save_model "
-                         "(the old xgboost_stage.pkl is not compatible with this pipeline)")
-    stage_clf = bundle["model"]
-    STAGE_FEATURES = list(bundle.get("features", DEFAULT_FEATURES))
-    STAGE_CLASSES = list(bundle.get("classes", DEFAULT_CLASSES))
-    STAGE_META = {k: bundle[k] for k in ("scale_pos_weight", "seed", "train_n_base",
-                                         "train_n_augmented", "detector") if k in bundle}
+    BUNDLE = joblib.load(STAGE_MODEL_PATH)
+    if not isinstance(BUNDLE, dict) or "probes" not in BUNDLE:
+        raise ValueError("expected a bundle saved by scripts/training/train_final_models.py "
+                         "(older xgboost_*.pkl files are not compatible with this pipeline)")
+    stage_clf = BUNDLE["model"]
+    STAGE_FEATURES = list(BUNDLE["features"])
+    STAGE_CLASSES = list(BUNDLE.get("classes", DEFAULT_CLASSES))
+    PROBES = BUNDLE["probes"]
     STAGE_OK = True
 except Exception as e:
     STAGE_ERR = f"Cannot load stage classifier: {e}"
+STAGE_META = {k: BUNDLE[k] for k in ("fold", "trained", "train_images", "train_observations",
+                                     "scale_pos_weight", "seed", "detector") if k in BUNDLE}
+CROP_PAD = float(BUNDLE.get("crop_pad", 0.05))
 
-# ───────────────────── FastSAM import+init ─────────────────────
-def _import_fastsam():
-    """Try multiple import paths for FastSAM."""
+def _detector_path():
+    if DETECTOR_WEIGHTS:
+        return DETECTOR_WEIGHTS
+    p = str(BUNDLE.get("detector_weights", "rfdetr_final.pth"))
+    return p if os.path.isabs(p) else os.path.join(os.path.dirname(os.path.abspath(STAGE_MODEL_PATH)), p)
+
+MODEL_PATH = _detector_path()
+
+# ───────────────────────── Detector ─────────────────────────
+class Detector:
+    """Same inference as Detector.raw / Detector.tiled in scripts/pipeline/detector_benchmark.py."""
+
+    def __init__(self, kind, weights):
+        self.kind = kind
+        if kind == "rfdetr":
+            from rfdetr import RFDETRBase
+            self.model = RFDETRBase(pretrain_weights=str(weights), resolution=728)
+            self.id_offset = None
+        else:
+            from ultralytics import YOLO, RTDETR
+            self.model = RTDETR(str(weights)) if kind == "rtdetr" else YOLO(str(weights))
+            try:
+                self.model.to(DEVICE)
+            except Exception:
+                pass
+
+    def raw(self, pil, conf):
+        """list of (box xyxy, score, class_name) on a PIL image."""
+        out = []
+        if self.kind == "rfdetr":
+            det = self.model.predict(pil, threshold=conf)
+            ids = np.asarray(det.class_id).astype(int)
+            if self.id_offset is None and len(ids):
+                self.id_offset = 1 if ids.min() >= 1 and ids.max() >= 2 else 0
+            for b, s, c in zip(det.xyxy, det.confidence, ids):
+                c = c - (self.id_offset or 0)
+                out.append(([float(v) for v in b], float(s), "exuviae" if c == 1 else "organism"))
+            return out
+        r = self.model.predict(pil, imgsz=IMG_SIZE, conf=conf, iou=0.45, device=DEVICE, verbose=False)[0]
+        if r.boxes is not None:
+            for b, c, s in zip(r.boxes.xyxy.cpu().numpy(), r.boxes.cls.cpu().numpy().astype(int), r.boxes.conf.cpu().numpy()):
+                out.append(([float(v) for v in b], float(s), bucket(c, r.names)))
+        return out
+
+    def tiled(self, pil, conf, tile, overlap):
+        W, H = pil.size
+        step = max(1, int(tile * (1 - overlap)))
+        xs = list(range(0, max(W - tile, 0) + 1, step)) or [0]
+        ys = list(range(0, max(H - tile, 0) + 1, step)) or [0]
+        if xs[-1] + tile < W:
+            xs.append(max(W - tile, 0))
+        if ys[-1] + tile < H:
+            ys.append(max(H - tile, 0))
+        dets = self.raw(pil, conf)
+        for tx in xs:
+            for ty in ys:
+                crop = pil.crop((tx, ty, min(tx + tile, W), min(ty + tile, H)))
+                for b, s, c in self.raw(crop, conf):
+                    dets.append(([b[0] + tx, b[1] + ty, b[2] + tx, b[3] + ty], s, c))
+        return nms_per_class(dets, RESCUE_NMS)
+
+
+def nms_per_class(dets, thr):
+    keep = []
+    for c in {d[2] for d in dets}:
+        cand = sorted([d for d in dets if d[2] == c], key=lambda d: -d[1])
+        while cand:
+            best = cand.pop(0)
+            keep.append(best)
+            cand = [d for d in cand if _iou_boxes(best[0], d[0]) <= thr]
+    return keep
+
+
+MODEL_OK, LOAD_ERR, detector = False, None, None
+try:
+    detector = Detector(DETECTOR_TYPE, MODEL_PATH)
+    MODEL_OK = True
+except Exception as e:
+    LOAD_ERR = f"Cannot load detector {MODEL_PATH}: {e}"
+RESCUE_OK = RESCUE_ENABLED and MODEL_OK
+
+# ───────────────────── BioCLIP-2 (appearance features) ─────────────────────
+BIO_OK, BIO_ERR, bio_model, bio_pre = False, None, None, None
+if STAGE_OK:
     try:
-        from ultralytics import FastSAM
-        return FastSAM, "ultralytics", None
-    except Exception as e1:
-        err1 = str(e1)
-    try:
-        from ultralytics.models.fastsam import FastSAM  # type: ignore
-        return FastSAM, "ultralytics.models", None
-    except Exception as e2:
-        err2 = str(e2)
-    try:
-        from fastsam import FastSAM  # type: ignore
-        return FastSAM, "fastsam", None
-    except Exception as e3:
-        err3 = str(e3)
-    try:
-        from FastSAM import FastSAM  # type: ignore
-        return FastSAM, "FastSAM", None
-    except Exception as e4:
-        err4 = str(e4)
-    return None, None, (
-        f"import_error: ultralytics[{err1}] | ultralytics.models[{err2}] | "
-        f"fastsam[{err3}] | FastSAM[{err4}]"
-    )
+        import open_clip
+        bio_model, _, bio_pre = open_clip.create_model_and_transforms(BUNDLE.get("bioclip_model", "hf-hub:imageomics/bioclip-2"))
+        bio_model = bio_model.to(DEVICE).eval()
+        BIO_OK = True
+    except Exception as e:
+        BIO_ERR = f"Cannot load BioCLIP-2: {e}"
 
-FastSAM, _fs_src, _fs_err = _import_fastsam()
-FASTSAM_AVAILABLE = FastSAM is not None
+def bio_embed(pil):
+    with torch.no_grad():
+        e = bio_model.encode_image(bio_pre(pil).unsqueeze(0).to(DEVICE))
+    return (e / e.norm(dim=-1, keepdim=True)).cpu().numpy()[0]
 
-SEG_OK, SEG_ERR, fastsam_model = False, None, None
-if FASTSAM_AVAILABLE:
-    if os.path.exists(FASTSAM_WEIGHTS):
-        try:
-            fastsam_model = FastSAM(FASTSAM_WEIGHTS)
-            SEG_OK = True
-        except Exception as e:
-            SEG_ERR = f"load_error: {e}"
-    else:
-        SEG_ERR = f"weights_not_found: {FASTSAM_WEIGHTS}"
-else:
-    SEG_ERR = _fs_err
+def crop_padded(pil, box):
+    """Crop enlarged by CROP_PAD on each side (as Bio.crop_emb in hybrid_classifier_cv.py)."""
+    x1, y1, x2, y2 = box
+    pw, ph = CROP_PAD * (x2 - x1), CROP_PAD * (y2 - y1)
+    return pil.crop((max(0, x1 - pw), max(0, y1 - ph), min(pil.width, x2 + pw), min(pil.height, y2 + ph)))
 
-# ───────────────────────── Warmup ─────────────────────────
-def warmup():
-    """Do a single dummy forward for faster first real inference."""
-    if not MODEL_OK:
-        return
-    dummy = np.zeros((IMG_SIZE, IMG_SIZE, 3), dtype=np.uint8)
-    kw = dict(imgsz=IMG_SIZE, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD,
-              device=DEVICE, verbose=False)
-    if USE_AMP:
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
-            yolo.predict(dummy, **kw)
-    else:
-        yolo.predict(dummy, **kw)
+def probe_proba(name, emb):
+    """P(post-moult) from a BioCLIP-2 probe; -1 if the box is missing or the probe could not be trained."""
+    p = PROBES.get(name)
+    if p is None or emb is None:
+        return -1.0
+    return float(p.predict_proba(emb[None, :])[0, 1])
 
-if MODEL_OK:
-    warmup()
+def appearance(pil, box_o, box_e):
+    return {
+        "p_global": probe_proba("global", bio_embed(pil)),
+        "p_org": probe_proba("organism", bio_embed(crop_padded(pil, box_o)) if box_o else None),
+        "p_exu": probe_proba("exuviae", bio_embed(crop_padded(pil, box_e)) if box_e else None),
+    }
 
 # ───────────────────────── Utils ─────────────────────────
-def model_names(m):
-    """Return YOLO class names from model (handles different layouts)."""
-    if hasattr(m, "names") and m.names:
-        return m.names
-    if hasattr(m, "model") and hasattr(m.model, "names"):
-        return m.model.names
-    return None
-
-def bucket(cls_id, names):
-    """Map a YOLO class id to 'organism' or 'exuviae' (as in unified_classifier_eval.py)."""
-    if isinstance(names, dict):
-        label = names.get(int(cls_id), str(cls_id))
-    elif names is not None:
-        try:
-            label = str(names[int(cls_id)])
-        except Exception:
-            label = str(cls_id)
-    else:
-        label = str(cls_id)
-    return "exuviae" if "exuv" in label.lower() else "organism"
-
 def _area(x1, y1, x2, y2):
     return max(0.0, x2 - x1) * max(0.0, y2 - y1)
 
@@ -274,6 +276,28 @@ def _box_to_mask(box, h, w) -> np.ndarray:
     m[y1:y2, x1:x2] = True
     return m
 
+
+def bucket(cls_id, names):
+    """Map a class id to 'organism' or 'exuviae' (as in unified_classifier_eval.py)."""
+    if isinstance(names, dict):
+        label = names.get(int(cls_id), str(cls_id))
+    elif names is not None:
+        try:
+            label = str(names[int(cls_id)])
+        except Exception:
+            label = str(cls_id)
+    else:
+        label = str(cls_id)
+    return "exuviae" if "exuv" in label.lower() else "organism"
+
+def to_classes(raw_dets):
+    """(box, score, class) list -> {'organism': [...], 'exuviae': [...]} after cross-class filtering."""
+    dets = {"organism": [], "exuviae": []}
+    for b, s, c in raw_dets:
+        dets[c].append({"box": b, "conf": s})
+    _filter_cross_overlap(dets, IOU_CROSS_NMS)
+    return dets
+
 def taxon_group_from_id(taxon_id):
     try:
         if taxon_id is None or str(taxon_id).strip() == "":
@@ -314,40 +338,6 @@ def build_features(box_o, box_e, pil_img, taxon_group):
         f[f"taxon_group_{g}"] = 1.0 if taxon_group == g else 0.0
     return {k: (-1.0 if v is None or (isinstance(v, float) and (np.isnan(v) or np.isinf(v))) else v) for k, v in f.items()}
 
-def detect_standard(pil):
-    """Primary pass: whole-image YOLO."""
-    kw = dict(imgsz=IMG_SIZE, conf=CONF_THRESHOLD, iou=IOU_THRESHOLD, device=DEVICE, verbose=False)
-    if USE_AMP:
-        with torch.autocast(device_type="cuda", dtype=torch.float16):
-            r = yolo.predict(pil, **kw)[0]
-    else:
-        r = yolo.predict(pil, **kw)[0]
-    names = model_names(yolo)
-    dets = {"organism": [], "exuviae": []}
-    if r.boxes is not None:
-        for (x1, y1, x2, y2), c, p in zip(r.boxes.xyxy.cpu().numpy(),
-                                          r.boxes.cls.cpu().numpy().astype(int),
-                                          r.boxes.conf.cpu().numpy()):
-            dets[bucket(c, names)].append({"box": [float(x1), float(y1), float(x2), float(y2)], "conf": float(p)})
-    _filter_cross_overlap(dets, IOU_CROSS_NMS)
-    return dets
-
-def detect_rescue(pil):
-    """Rescue pass: SAHI tiled inference at low confidence."""
-    r = get_sliced_prediction(
-        pil, rescue_model,
-        slice_height=RESCUE_SLICE, slice_width=RESCUE_SLICE,
-        overlap_height_ratio=RESCUE_OVERLAP, overlap_width_ratio=RESCUE_OVERLAP,
-        verbose=0,
-    )
-    dets = {"organism": [], "exuviae": []}
-    for p in r.object_prediction_list:
-        name = "exuviae" if "exuv" in p.category.name.lower() else "organism"
-        x1, y1, x2, y2 = p.bbox.to_xyxy()
-        dets[name].append({"box": [float(x1), float(y1), float(x2), float(y2)], "conf": float(p.score.value)})
-    _filter_cross_overlap(dets, IOU_CROSS_NMS)
-    return dets
-
 def _safe(obj):
     """Convert numpy types to native Python types for JSON serialization."""
     if isinstance(obj, (np.integer,)):
@@ -360,33 +350,80 @@ def _safe(obj):
         return {k: _safe(v) for k, v in obj.items()}
     return obj
 
+# ───────────────────── FastSAM import+init ─────────────────────
+def _import_fastsam():
+    """Try multiple import paths for FastSAM."""
+    try:
+        from ultralytics import FastSAM
+        return FastSAM, "ultralytics", None
+    except Exception as e1:
+        err1 = str(e1)
+    try:
+        from ultralytics.models.fastsam import FastSAM  # type: ignore
+        return FastSAM, "ultralytics.models", None
+    except Exception as e2:
+        err2 = str(e2)
+    try:
+        from fastsam import FastSAM  # type: ignore
+        return FastSAM, "fastsam", None
+    except Exception as e3:
+        err3 = str(e3)
+    try:
+        from FastSAM import FastSAM  # type: ignore
+        return FastSAM, "FastSAM", None
+    except Exception as e4:
+        err4 = str(e4)
+    return None, None, (
+        f"import_error: ultralytics[{err1}] | ultralytics.models[{err2}] | "
+        f"fastsam[{err3}] | FastSAM[{err4}]"
+    )
+
+FastSAM, _fs_src, _fs_err = _import_fastsam()
+FASTSAM_AVAILABLE = FastSAM is not None
+
+SEG_OK, SEG_ERR, fastsam_model = False, None, None
+if FASTSAM_AVAILABLE:
+    if os.path.exists(FASTSAM_WEIGHTS):
+        try:
+            fastsam_model = FastSAM(FASTSAM_WEIGHTS)
+            SEG_OK = True
+        except Exception as e:
+            SEG_ERR = f"load_error: {e}"
+    else:
+        SEG_ERR = f"weights_not_found: {FASTSAM_WEIGHTS}"
+else:
+    SEG_ERR = _fs_err
+
 # ───────────────────────── Routes ─────────────────────────
 @app.get("/healthz")
 def healthz():
     """Basic health check endpoint."""
+    ok = MODEL_OK and STAGE_OK and BIO_OK
     return jsonify({
-        "ok": MODEL_OK,
+        "ok": ok,
         "device": DEVICE,
+        "detector": DETECTOR_TYPE,
         "model": os.path.basename(MODEL_PATH),
         "model_loaded": MODEL_OK,
-        "rescue_loaded": RESCUE_OK,
+        "rescue_enabled": RESCUE_OK,
         "stage_model": os.path.basename(STAGE_MODEL_PATH),
         "stage_model_loaded": STAGE_OK,
         "stage_model_meta": _safe(STAGE_META),
+        "bioclip_loaded": BIO_OK,
         "segmentation_loaded": SEG_OK,
         "seg_backend": _fs_src,
         "fastsam_weights": FASTSAM_WEIGHTS,
         "error": LOAD_ERR if not MODEL_OK else None,
-        "rescue_error": RESCUE_ERR if not RESCUE_OK else None,
         "stage_error": STAGE_ERR if not STAGE_OK else None,
+        "bioclip_error": BIO_ERR if not BIO_OK else None,
         "seg_error": SEG_ERR if not SEG_OK else None
-    }), (200 if MODEL_OK else 500)
+    }), (200 if ok else 500)
 
 @app.post("/predict_image")
 def predict_image():
-    """Main endpoint: YOLO (+ SAHI rescue) + unified XGBoost stage + optional FastSAM masks."""
+    """Main endpoint: RF-DETR (+ tiled rescue) + hybrid stage classifier + optional FastSAM masks."""
     if not MODEL_OK:
-        return jsonify({"ok": False, "error": "YOLO not loaded"}), 500
+        return jsonify({"ok": False, "error": LOAD_ERR or "detector not loaded"}), 500
     if "image" not in request.files:
         return jsonify({"ok": False, "error": "missing 'image' field"}), 400
 
@@ -404,30 +441,32 @@ def predict_image():
 
         # ───────────── Detection: primary pass, then rescue only if empty ─────────────
         t0 = time.time()
-        dets_by_cls = detect_standard(pil)
+        dets_by_cls = to_classes(detector.raw(pil, CONF_THRESHOLD))
         detection_pass = "standard"
         best_org, best_exu = _best(dets_by_cls)
         rescue_attempted = False
         if best_org is None and best_exu is None and RESCUE_OK:
             rescue_attempted = True
-            dets_by_cls = detect_rescue(pil)
+            dets_by_cls = to_classes(detector.tiled(pil, RESCUE_CONF, RESCUE_SLICE, RESCUE_OVERLAP))
             best_org, best_exu = _best(dets_by_cls)
             if best_org is not None or best_exu is not None:
-                detection_pass = "sahi_rescue"
+                detection_pass = "tiled_rescue"
         infer_ms = int((time.time() - t0) * 1000)
 
-        # ───────────── Stage: unified classifier on complete or partial evidence ─────────────
-        stage_label, stage_confidence, stage_error, debug_feats = None, None, None, None
+        # ───────────── Stage: hybrid classifier on complete or partial evidence ─────────────
+        stage_label, stage_confidence, stage_error, debug_feats, app_scores = None, None, None, None, None
         if best_org is None and best_exu is None:
             stage_rule = "no_detection"
         else:
             stage_rule = "classifier" if (best_org is not None and best_exu is not None) else (
                 "classifier_organism_only" if best_org is not None else "classifier_exuviae_only")
-            if detection_pass == "sahi_rescue":
+            if detection_pass == "tiled_rescue":
                 stage_rule += "_rescued"
-            if STAGE_OK:
+            if STAGE_OK and BIO_OK:
                 try:
                     feat = build_features(best_org, best_exu, pil, taxon_group)
+                    app_scores = appearance(pil, best_org, best_exu)
+                    feat.update(app_scores)
                     X = pd.DataFrame([[float(feat.get(n, -1.0)) for n in STAGE_FEATURES]], columns=STAGE_FEATURES)
                     proba = stage_clf.predict_proba(X)[0]
                     idx = int(np.argmax(proba))
@@ -437,6 +476,8 @@ def predict_image():
                         debug_feats = {"ordered": list(zip(STAGE_FEATURES, X.iloc[0].tolist()))}
                 except Exception as e:
                     stage_error = str(e)
+            else:
+                stage_error = STAGE_ERR or BIO_ERR
 
         # ───────────── Base detections for frontend ─────────────
         detections_out = []
@@ -519,6 +560,7 @@ def predict_image():
             "inference_ms": infer_ms,
             "image": {"width": int(W), "height": int(H)},
             "detections": _safe(detections_out),
+            "best_boxes": {"organism": best_org, "exuviae": best_exu},
             "detection_pass": detection_pass,
             "rescue_attempted": rescue_attempted,
             "taxon_group": taxon_group,
@@ -527,11 +569,12 @@ def predict_image():
             "masks": masks_out,
             "stage": stage_label,
             "stage_confidence": stage_confidence,
+            "appearance": _safe(app_scores),
             "class_labels": STAGE_CLASSES,
             "stage_rule": stage_rule,
         }
-        if stage_error or not STAGE_OK:
-            out["stage_error"] = (stage_error or "") + ("" if STAGE_OK else f" | {STAGE_ERR}")
+        if stage_error:
+            out["stage_error"] = stage_error
         if DEBUG_FEATURES and debug_feats is not None:
             out["debug_features"] = _safe(debug_feats)
 

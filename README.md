@@ -5,10 +5,11 @@
 The project is split into two main components:
 
 - **Vision pipeline (`vision/`)** – given an arthropod image, it:
-  - detects organism and exuviae with a fine-tuned YOLO model,
-  - builds a segmentation-like mask,
-  - extracts geometric / colour features,
-  - predicts the moulting stage and related attributes.
+  - detects organism and exuviae with a fine-tuned RF-DETR detector,
+  - extracts geometric / colour features from the boxes and BioCLIP-2
+    appearance features from the whole image and the box crops,
+  - predicts the moulting stage (moulting vs. post-moult) with a hybrid XGBoost classifier,
+  - optionally overlays FastSAM segmentation masks for visualisation.
 
 - **LLM pipeline (`llm/`)** – given a DOI, PDF, or plain text, it:
   - downloads the paper (via Unpaywall),
@@ -74,54 +75,45 @@ Open **http://localhost:8080**. The gateway defaults to proxying
 
 ## 🔬 High-level Architecture
 
-### 1. Vision / CNN–YOLO module (`vision/`)
+### 1. Vision module (`vision/`)
 
-> The vision pipeline is currently exposed as a separate demo (MoultVision), and is designed to be integrated with the LLM-based traits in a unified MoultGPT API.
+> The vision pipeline is exposed as a separate demo (MoultVision) and in the unified demo (`frontend/`).
 
-1. **Object detection (YOLO)**
-   - Fine-tuned YOLO model detects:
-     - `organism` (living specimen),
-     - `exuviae` (shed exoskeleton).
-   - Produces bounding boxes with class labels and confidences.
-   - Weights ship directly in the repo: `vision/models/yolo_detect.pt`
-     (YOLO11n, fine-tuned; see the paper for the architecture comparison
-     and hyperparameter search behind this choice).
+1. **Object detection (RF-DETR)**
+   - A fine-tuned RF-DETR (Base) detects `organism` (living specimen) and
+     `exuviae` (shed exoskeleton), with boxes and confidences (threshold 0.35).
+   - Selected in a cross-validated benchmark of seven detection strategies
+     (YOLO11n/s/m, YOLO11n on tiles, single-class YOLO11n + BioCLIP-2 crops,
+     RT-DETR-L, RF-DETR); see "Reproducing the paper results" below.
+   - **Rescue pass:** if no box at all is found, the same detector is run on
+     900 px tiles (overlap 0.35) plus the whole image at confidence 0.10.
+   - Weights: `vision/models/rfdetr_final.pth` (archived on Zenodo, too large for git).
 
-2. **Segmentation-style masks**
-   - From the bounding boxes, the pipeline generates a **mask channel** distinguishing:
-     - organism region,
-     - exuviae region,
-     - background.
-   - This mask can be concatenated with RGB as a 4th channel for CNN models, or used to derive geometric features.
+2. **Features**
+   - Geometric: box coordinates, overlap, centroid distance, exuvia height.
+   - Photometric: mean green / grayscale intensity of the organism box.
+   - Taxonomic group (Chelicerata / Myriapoda / Crustacea / Hexapoda), chosen by the user.
+   - Detection indicators (`organism_detected`, `exuviae_detected`).
+   - Appearance: P(post-moult) from class-weighted logistic-regression probes on
+     frozen BioCLIP-2 embeddings of the whole image, the organism crop and the
+     exuviae crop (`-1` when a box is missing).
 
-3. **Feature extraction & classification (XGBoost)**
-   - Geometric features:
-     - box coordinates, IoU overlap, centroid distance, exuvia height, etc.
-   - Intensity / colour statistics:
-     - mean RGB / grayscale per region.
-   - Taxonomic one-hot features (Chelicerata / Myriapoda / Crustacea / Hexapoda).
-   - Stage assignment is **not** a single 4-way classifier call. A deterministic
-     rule handles single-entity images; `XGBoost` is only invoked for the
-     ambiguous both-detected case:
-     - exuvia detected, no organism → `exuviae` (rule)
-     - organism detected, no exuvia → `post-moult` (rule)
-     - both detected → `XGBoost` predicts `moulting` vs. `post-moult`
-   - `XGBoost` was compared with Logistic Regression, SVM (RBF), and Random
-     Forest during an earlier model-selection stage on annotated boxes
-     (`vision/scripts/results/classifier_benchmark_summary_OFFICIAL_SPLIT.csv`,
-     S1 Table of the paper); its hyperparameters were then fixed for all
-     experiments. The cross-validated results of the paper are described in
-     "Reproducing the paper results" below.
-   - Weights ship in the repo directly (small enough for plain git, no LFS
-     needed): `vision/models/xgboost_stage.pkl` + `vision/models/label_encoder.pkl`.
+3. **Stage classification (hybrid XGBoost)**
+   - One class-weighted XGBoost for moulting vs. post-moult, trained with
+     masking augmentation so that it also handles organism-only and
+     exuviae-only detections. No box after the rescue pass → no stage.
+   - Hyperparameters fixed after an earlier model-selection stage on annotated
+     boxes (`vision/scripts/results/classifier_benchmark_summary_OFFICIAL_SPLIT.csv`,
+     S1 Table of the paper).
+   - Model: `vision/models/stage_hybrid.pkl` (XGBoost + the three probes), trained by
+     `vision/scripts/training/train_final_models.py --fold all`.
+   - `vision/scripts/eval/check_backend_parity.py --fold k` verifies that the
+     backend reproduces the cross-validated predictions image by image.
 
-4. **Data generation**
-   - The vision data used for YOLO and XGBoost is **self-generated** from iNaturalist images (only CC0, CC-BY, CC-BY-NC):
-     - Raw images and metadata are processed by utility scripts (e.g. `vision/utility/build_dataset.py`).
-     - The script constructs:
-       - YOLO-style `images/` and `labels/` directories,
-       - CSV feature tables for the XGBoost training pipeline.
-   - Only **small subsets** and example files are kept in the public repo; large datasets are excluded.
+4. **Data**
+   - Images from the iNaturalist project *Moulting Arthropods* (CC0, CC BY, CC BY-NC
+     at download time); box annotations, stage labels, fold assignments and image
+     attribution are in `vision/data/` (images are archived on Zenodo).
 
 5. **Rendering and frontend**
    - The MoultVision React frontend:
@@ -130,7 +122,7 @@ Open **http://localhost:8080**. The gateway defaults to proxying
      - Displays:
        - 🟥 organism box,
        - 🟦 exuviae box,
-       - 🟢 predicted stage + confidence,
+       - 🟢 predicted stage + confidence (moulting / post-moult),
        - optional FastSAM segmentation overlay (`FastSAM-x.pt`, downloaded
          separately — see the "Vision Backend" section below — not bundled
          in the repo due to its size).
@@ -245,6 +237,7 @@ from `vision/`; per-image predictions of every experiment are versioned in
 | Whole-image baselines (BioCLIP-2 probe, fine-tuned CNN) | `python scripts/pipeline/image_level_baseline.py --methods bioclip,cnn_iv --device 0` | `scripts/results/cv_imagecls/` |
 | Hybrid geometry–appearance classifier (final pipeline: RF-DETR + hybrid) | `python scripts/pipeline/hybrid_classifier_cv.py --detectors rfdetr,rtdetr,yolo11n,oracle --device 0` | `scripts/results/cv_hybrid/` |
 | Confidence intervals and paired comparisons (cluster bootstrap) | `python scripts/eval/bootstrap_ci.py --n_boot 5000` | `scripts/results/cv_stats/` |
+| Models used by the backend (all 610 observations) and parity check against the cross-validation | `python scripts/training/train_final_models.py --fold all --device 0`; `python scripts/training/train_final_models.py --fold 0 --device 0 && python scripts/eval/check_backend_parity.py --fold 0` | `models/stage_hybrid.pkl`, `models/rfdetr_final.pth` |
 | Ablation of pipeline components (fold 0) | `python scripts/pipeline/unified_classifier_eval.py --backend standard --rescue` (and the variants listed in the script docstring) | `scripts/results/unified_classifier_eval_*.csv` |
 
 `run_experiments.sh`, `run_round2.sh` and `run_round3.sh` chain these steps in
@@ -319,20 +312,25 @@ Heavy models, large datasets, logs, and PDFs are excluded.
 │
 ├── vision/
 │   ├── backend/
-│   │   └── app.py                # Flask API for YOLO + features + stage classification
+│   │   └── app.py                # Flask API: RF-DETR + rescue + hybrid stage classifier + FastSAM
 │   ├── models/
-│   │   ├── yolo_detect.pt        # fine-tuned YOLO11n detector (~5 MB)
-│   │   ├── xgboost_stage.pkl     # stage classifier (moulting vs. post-moult)
-│   │   └── label_encoder.pkl     # matching label encoder
+│   │   ├── stage_hybrid.pkl      # hybrid stage classifier (XGBoost + BioCLIP-2 probes)
+│   │   └── rfdetr_final.pth      # RF-DETR detector -- from Zenodo, not in git
 │   │       # FastSAM-x.pt not included (~139 MB) -- download separately,
-│   │       # see "Vision Backend -- How to Run" above
+│   │       # see "Vision Backend -- How to Run" below
+│   │       # yolo_detect.pt / xgboost_stage.pkl: earlier pipeline, kept for reference
 │   ├── data/
-│   │   ├── yolo/                 # tiny YOLO sample dataset (images + labels)
-│   │   └── inat_raw/             # small raw sample only (full dataset excluded)
+│   │   ├── annotated_features.csv  # box annotations and stage labels
+│   │   ├── master_split.csv        # original development split (fold 0)
+│   │   ├── cv/fold_k/split.csv     # observation-grouped cross-validation folds
+│   │   └── inat_raw/               # iNaturalist metadata + attribution (images on Zenodo)
 │   ├── frontend/
 │   │   └── src/                  # React interface (MoultVision)
 │   ├── scripts/
-│   │   ├── training/             # YOLO / XGBoost training utilities
+│   │   ├── pipeline/             # cross-validation, detector benchmark, baselines, hybrid classifier
+│   │   ├── eval/                 # bootstrap statistics, backend parity check
+│   │   ├── results/              # per-image predictions and statistics of every experiment
+│   │   ├── training/             # training utilities, train_final_models.py
 │   │   └── yolo/                 # YOLO-specific helpers (e.g. split_dataset_yolo.py)
 │   └── utility/
 │       ├── annotation/           # bounding box / keypoint annotation tools
@@ -356,13 +354,14 @@ Heavy models, large datasets, logs, and PDFs are excluded.
 
 ### 1. Requirements
 
-- Python ≥ 3.10  
+- Python 3.12 (versions used for the paper: `vision/requirements.txt`)  
 - `conda` or `venv` recommended  
-- GPU optional (YOLO runs fine on CPU for demo purposes)
+- GPU optional (CPU inference works, a few seconds per image)
 
-> **Model weights:** `vision/models/yolo_detect.pt`, `xgboost_stage.pkl`,
-> and `label_encoder.pkl` ship directly in the repo (well under GitHub's
-> size limits). `FastSAM-x.pt` (~139 MB, used only for the optional
+> **Model weights:** `vision/models/stage_hybrid.pkl` ships in the repo;
+> `vision/models/rfdetr_final.pth` is in the Zenodo release (or rebuild both with
+> `python scripts/training/train_final_models.py --fold all`, from `vision/`).
+> BioCLIP-2 is downloaded from the Hugging Face Hub on first start. `FastSAM-x.pt` (~139 MB, used only for the optional
 > segmentation overlay) is **not** included — download it from the
 > [FastSAM releases](https://github.com/CASIA-IVA-Lab/FastSAM) and place
 > it at `vision/models/FastSAM-x.pt` if you want the segmentation toggle;
@@ -371,7 +370,7 @@ Heavy models, large datasets, logs, and PDFs are excluded.
 ### 2. Create and activate environment
 
 ```bash
-conda create -n moultgpt_vision python=3.10
+conda create -n moultgpt_vision python=3.12
 conda activate moultgpt_vision
 pip install -r vision/requirements.txt
 ```
@@ -401,7 +400,9 @@ A React interface opens at http://localhost:3000, where you can upload an image 
 
 ## 🖼️ Vision Module – Examples
 
-### YOLO + stage classifier (3 examples)
+### Detection + stage classifier (3 examples)
+
+> Screenshots from an earlier version of the interface (YOLO detector, separate `exuviae` stage); they will be replaced with the current pipeline.
 
 | ![example_1](output/example_1.png) | ![example_2](output/example_2.png) | ![example_3](output/example_3.png) |
 |:----------------------------------:|:----------------------------------:|:----------------------------------:|
@@ -641,7 +642,9 @@ Given an economics paper with no arthropods and no moulting sentences:
 - [GROBID](https://github.com/kermitt2/grobid)
 - [Unpaywall API](https://unpaywall.org/products/api)
 - [rdflib](https://rdflib.readthedocs.io/)
-- [Ultralytics YOLO](https://github.com/ultralytics/ultralytics)
+- [RF-DETR](https://github.com/roboflow/rf-detr)
+- [Ultralytics YOLO / RT-DETR](https://github.com/ultralytics/ultralytics)
+- [BioCLIP 2](https://huggingface.co/imageomics/bioclip-2) via [OpenCLIP](https://github.com/mlfoundations/open_clip)
 - [XGBoost](https://xgboost.readthedocs.io/)
 - [scikit-learn](https://scikit-learn.org/)
 - [Hugging Face Transformers](https://huggingface.co/docs/transformers/) / [Datasets](https://huggingface.co/docs/datasets/) / [PEFT](https://huggingface.co/docs/peft/)

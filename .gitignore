@@ -103,6 +103,8 @@ vision/models/*
 !vision/models/label_encoder.pkl
 !vision/models/xgboost_stage_OFFICIAL_SPLIT_13feat.pkl
 !vision/models/label_encoder_OFFICIAL_SPLIT_13feat.pkl
+# final stage classifier of the paper (small); the RF-DETR checkpoint (rfdetr_final.pth) is on Zenodo
+!vision/models/stage_hybrid.pkl
 
 # Stray auto-downloaded checkpoints that land in vision/ root when a script
 # is run from the wrong cwd (e.g. yoloe-11s-seg.pt, mobileclip_blt.ts) --
