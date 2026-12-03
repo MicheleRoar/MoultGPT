@@ -28,8 +28,6 @@ Thumbs.db
 Untitled*.ipynb
 debug_*.py
 
-# Local AI-assistant tooling config, not part of the project
-.claude/
 testfile_delete_me.txt
 
 #######################################
